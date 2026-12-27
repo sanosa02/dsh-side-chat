@@ -46,7 +46,7 @@ function assistantMsg(id, text) {
 }
 
 function makeParent({ id = 'main-1', cwd = '/workspace', events = [], provider = 'deepseek', model = 'deepseek-flash', maxTokens = 2048, reasoningEffort, headerConfig } = {}) {
-  return {
+  const parent = {
     id,
     options: {
       ...(provider === undefined ? {} : { provider }),
@@ -61,6 +61,19 @@ function makeParent({ id = 'main-1', cwd = '/workspace', events = [], provider =
     },
     ctx: { marker: 'parent-ctx', id },
   }
+  parent.session.readonlyView = () => ({
+    fork: async (childId, forkOptions) => {
+      parent.forks.push({ childId, ...forkOptions, events: events.slice(0, forkOptions.at + 1) })
+      return {
+        sessionId: childId,
+        meta: forkOptions.meta,
+        seed: events.slice(0, forkOptions.at + 1),
+        close: async () => {},
+      }
+    },
+  })
+  parent.forks = []
+  return parent
 }
 
 const DEFAULT_SERVICES = {
@@ -76,6 +89,7 @@ function makeRuntime({ parents = [], services = {}, createDelayMs = 0, createFai
   const listeners = new Map()
   const warnings = []
   const created = []
+  const forks = []
   const handles = []
   const disposed = []
   const resumed = []
@@ -170,8 +184,22 @@ function makeRuntime({ parents = [], services = {}, createDelayMs = 0, createFai
     agents: {
       get: (id) => parentMap.get(id),
       create: async (options) => {
+        // DSH 0.3.0-rc.4+: agents.create starts an empty Session only.
+        if (options.seed?.length || options.inheritedEventCount || options.meta?.isSeeded) {
+          throw new Error('ctx.agents.create() starts an empty Session. Use ctx.agents.createFromData() to import or fork history.')
+        }
         if (createDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, createDelayMs))
         return defaultCreate(options)
+      },
+      createFromData: async (data, options = {}) => {
+        if (createDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, createDelayMs))
+        return defaultCreate({
+          ...options,
+          sessionId: data.sessionId,
+          meta: { ...data.meta, isSeeded: true },
+          seed: data.seed,
+          inheritedEventCount: data.seed.length,
+        })
       },
       resume: async (options) => {
         resumed.push(options)
@@ -235,6 +263,7 @@ function makeRuntime({ parents = [], services = {}, createDelayMs = 0, createFai
     listeners,
     warnings,
     created,
+    forks,
     handles,
     disposed,
     locateCalls,
@@ -649,6 +678,10 @@ test('create seeds the completed-turn prefix and is idempotent per source', asyn
   assert.deepEqual(options.meta, { cwd: '/workspace', agentPreset: 'cordis', isSeeded: true, origin: 'subagent' })
   assert.equal(Object.hasOwn(options.meta, 'parentSession'), false)
   assert.deepEqual(options.agentOptions, { provider: 'deepseek', model: 'deepseek-flash', maxTokens: 2048 })
+  assert.equal(parent.forks.length, 1)
+  assert.equal(parent.forks[0].childId, first.body.sessionId)
+  assert.equal(parent.forks[0].at, 3, 'fork inherits up to the last completed turn end')
+  assert.equal(parent.forks[0].meta.isSeeded, undefined, 'the fork marks the child seeded, not the caller')
 
   const second = await post(runtime, 'create', { sourceId: 'main-1' })
   assert.equal(second.body.ok, true)
@@ -704,8 +737,17 @@ test('create inspects the live log, injects the boundary and composes the parent
   assert.deepEqual(boundary.data.source, { kind: 'plugin:side-chat' })
   assert.equal(boundary.surfaceOp, 'append')
   assert.match(boundary.data.content[0].text, /User: in flight request/)
-  assert.match(boundary.data.content[0].text, /Assistant: still working/)
+  assert.doesNotMatch(
+    boundary.data.content[0].text,
+    /Assistant: still working/,
+    'the running turn\'s partial answer is not history and must not be injected'
+  )
   assert.doesNotMatch(boundary.data.content[0].text, /main task/)
+  assert.match(
+    boundary.data.content[0].text,
+    /The message that follows this one is the current request/u,
+    'the boundary tells the agent which message is the actual request'
+  )
 
   assert.equal(child.childCtx.systemPrompt.sections.length, 1)
   assert.equal(child.childCtx.systemPrompt.sections[0].name, 'side-chat:instructions')
@@ -2571,6 +2613,16 @@ test('parentLookupTool returns recent main-conversation text and caps the reques
   assert.doesNotMatch(one, /main task/)
   assert.match(one, /still working/)
   assert.equal(await parentLookupTool(makeParent({ events: [] })).execute({}), 'The main conversation has no text messages to show yet.')
+})
+
+test('recentMainContext drops the running turn but keeps committed history', () => {
+  const fromFloor = recentMainContext(BASE_EVENTS, 4, 2000, { activeTurn: true })
+  assert.match(fromFloor, /in flight request/, 'the parent\'s live question is still reference')
+  assert.doesNotMatch(fromFloor, /still working/, 'its partial answer is not')
+
+  const wholeHistory = recentMainContext(BASE_EVENTS, 0, 2000, { activeTurn: false })
+  assert.match(wholeHistory, /still working/, 'without a fork floor the assistant text is real history')
+  assert.match(wholeHistory, /main task/)
 })
 
 test('create registers the parent-lookup tool unless the request disables it', async () => {

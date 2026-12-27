@@ -487,6 +487,11 @@ function expandElement(element) {
   return component(element.props)
 }
 
+/** Live block kinds of one panel, as the renderer would draw them. */
+function liveKinds(exports, runtime, panelId) {
+  return exports.liveBlocksOf(runtime.getState(panelId)).map((block) => block.kind)
+}
+
 function flush() {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
@@ -636,8 +641,14 @@ test('apply registers the sidebar tab type, the localized body slot and the clos
   const { exports } = loadBundle()
   const { registered, injected, tabTypes, closeHandlers, locale } = applyBundle(exports)
 
-  assert.deepEqual(injected, ['sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', 'conversation.chat.text-interaction', 'shell.overlay'])
-  assert.equal(registered.length, 4)
+  assert.deepEqual(injected, [
+    'sidebar.right.pane.tab',
+    'sidebar.right.pane.tab.title',
+    'conversation.chat.text-interaction',
+    'shell.overlay',
+    'shell.overlay'
+  ])
+  assert.equal(registered.length, 5)
   const body = registered.find((entry) => entry.options.name === 'sidebar.right.pane.tab')
   const title = registered.find((entry) => entry.options.name === 'sidebar.right.pane.tab.title')
   assert.ok(body !== undefined, 'tab body slot must be registered')
@@ -707,6 +718,7 @@ test('the selection action queues the text and opens a new side chat tab', () =>
   assert.equal(surface.options.locale, NS)
   const face = surface.options.inject('session-1')
   assert.equal(typeof face.open, 'function')
+  assert.equal(typeof face.more, 'function')
   let dismissed = 0
   const tree = surface.component({
     ...face,
@@ -714,11 +726,14 @@ test('the selection action queues the text and opens a new side chat tab', () =>
     dismiss: () => { dismissed += 1 },
     readText: () => 'picked text'
   })
-  assert.equal(tree.type, 'button')
-  assert.equal(tree.className, undefined)
-  assert.equal(tree.props['aria-label'], '在侧边对话中提问')
-  tree.props.onClick()
+  assert.equal(tree.length, 2, 'the seat renders both segments')
+  const ask = tree[0]
+  assert.equal(ask.type, 'button')
+  assert.equal(ask.props.className, 'sc-ask-action')
+  assert.equal(ask.props['aria-label'], '在侧边对话中提问')
+  ask.props.onClick()
   assert.equal(dismissed, 1)
+  assert.equal(tree[1].props['aria-label'], '更多详情')
   assert.deepEqual(openedTabs, [exports.SIDE_CHAT_KIND])
   const body = registered.find((entry) => entry.options.name === 'sidebar.right.pane.tab')
   const runtime = body.options.inject('session-1').runtime
@@ -736,6 +751,476 @@ test('selectionDraftText quotes the selection and leaves the caret on the next l
   assert.equal(exports.selectionDraftText('trailing\n\n'), '> trailing\n')
   assert.equal(exports.selectionDraftText(''), '')
   assert.equal(exports.selectionDraftText(undefined), '')
+})
+
+test('detailsDraftText quotes the selection and appends the implicit instruction', () => {
+  const { exports } = loadBundle()
+  assert.equal(exports.detailsDraftText('picked text', 'Explain'), '> picked text\n\nExplain')
+  assert.equal(exports.detailsDraftText('first\nsecond', 'Explain'), '> first\n> second\n\nExplain')
+  assert.equal(exports.detailsDraftText('', 'Explain'), '')
+  assert.equal(exports.detailsDraftText(undefined, 'Explain'), '')
+
+  // Without a locale snapshot the fallback must be the same request the UI sends.
+  const fallback = exports.detailsDraftText('picked text')
+  assert.ok(fallback.startsWith('> picked text\n\n'), fallback)
+  assert.equal(fallback.slice('> picked text\n\n'.length), exports.EN_DICT['details.prompt'])
+  assert.equal(exports.detailsDraftText('picked text', '   '), fallback, 'a blank prompt falls back too')
+})
+
+test('the implicit instruction carries the whole brief, not just a request for more', () => {
+  const { exports } = loadBundle()
+  for (const dict of [exports.EN_DICT, exports.ZH_DICT]) {
+    const prompt = dict['details.prompt']
+    assert.match(prompt, /Do not restate|不要.{0,6}复述/u, 'it must forbid echoing the quote')
+    assert.match(prompt, /path:line/u, 'it must demand file/line citations instead of guesses')
+    assert.match(prompt, /Read-only|只读/u, 'it must keep the agent read-only')
+    assert.match(prompt, /unverified|未验证/u, 'it must allow marking a claim unverified')
+    assert.match(prompt, /short|简短/u, 'it must budget the length')
+    assert.match(prompt, /language|语言/u, 'it must pin the answer language')
+    assert.match(prompt, /answer in one or two sentences|一两句话给出结论/u, 'it must force the verdict first')
+    assert.match(prompt, /Plain words|说人话/u, 'it must ask for plain language without dumbing down')
+    assert.match(prompt, /only about the quoted passage|只回答上面引用的内容/u, 'it must scope the answer to the passage')
+  }
+})
+
+function fakeElement(attrs = {}, parent = null) {
+  const element = {
+    nodeType: 1,
+    parentElement: parent,
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+    closest: undefined
+  }
+  return element
+}
+
+test('sessionIdFromElement resolves the parent session the way the shell does', () => {
+  const { exports } = loadBundle()
+  const root = fakeElement({ 'data-conversation-session': 'session-1' })
+  const middle = fakeElement({}, root)
+  const leaf = fakeElement({}, middle)
+  assert.equal(exports.sessionIdFromElement(leaf), 'session-1', 'an ancestor walk finds the conversation root')
+  assert.equal(exports.sessionIdFromElement(fakeElement({})), null, 'an untagged element yields null, never a throw')
+  assert.equal(exports.sessionIdFromElement(null), null)
+
+  // When the shell exposes `closest`, that is used first (its own mechanism).
+  const holder = fakeElement({ 'data-conversation-session': 'session-2' })
+  const node = fakeElement({}, null)
+  node.closest = (selector) => (selector === '[data-conversation-session]' ? holder : null)
+  assert.equal(exports.sessionIdFromElement(node), 'session-2')
+})
+
+test('resizeFloatFrame moves the right edge for se and the left edge for sw', () => {
+  const { exports } = loadBundle()
+  const origin = { left: 100, top: 200, width: 400, height: 300 }
+
+  const southeast = exports.resizeFloatFrame(origin, 'se', 60, 40)
+  assert.deepEqual(southeast, { left: 100, top: 200, width: 460, height: 340 })
+
+  const southwest = exports.resizeFloatFrame(origin, 'sw', 60, 40)
+  assert.deepEqual(southwest, { left: 160, top: 200, width: 340, height: 340 }, 'the left edge moves, the right one stays')
+
+  const shrink = exports.resizeFloatFrame(origin, 'sw', -60, -40)
+  assert.deepEqual(shrink, { left: 40, top: 200, width: 460, height: 260 })
+
+  const floored = exports.resizeFloatFrame(origin, 'sw', 5000, -5000)
+  assert.equal(floored.width, 240, 'the minimum width wins')
+  assert.equal(floored.left, origin.left + origin.width - 240, 'the right edge is preserved at the floor')
+  assert.equal(floored.height, 160)
+})
+
+test('the seeded instruction carries the language the answer must use', () => {
+  const { exports } = loadBundle()
+  for (const dict of [exports.EN_DICT, exports.ZH_DICT]) {
+    assert.match(dict['details.prompt'], /language|语言/u, 'the implicit prompt must name the answer language')
+  }
+})
+
+test('detailsDisplayText hides the seeded instruction but keeps a real follow-up', () => {
+  const { exports } = loadBundle()
+  assert.equal(
+    exports.detailsDisplayText('> src/client/index.ts\n\nTell me more about this.', 'Tell me more about this.'),
+    '> src/client/index.ts'
+  )
+  assert.equal(exports.detailsDisplayText('> a\n> b\n\nExplain', 'Explain'), '> a\n> b')
+  assert.equal(exports.detailsDisplayText('just a follow-up', 'Explain'), 'just a follow-up')
+  assert.equal(
+    exports.detailsDisplayText(`> x\n\n${exports.EN_DICT['details.prompt']}`),
+    '> x',
+    'the implicit fallback instruction also hides'
+  )
+  assert.equal(exports.detailsDisplayText(undefined, 'x'), '')
+})
+
+test('decodeRateOf measures the streaming window only', () => {
+  const { exports } = loadBundle()
+  const rate = exports.decodeRateOf(1000, 3000, 400)
+  assert.deepEqual(rate, { outputTokens: 400, seconds: 2, perSecond: 200, measured: true })
+  assert.equal(exports.decodeRateOf(1000, 1100, 40), null, 'a sub-quarter-second window says nothing')
+  assert.equal(exports.decodeRateOf(1000, 3000, 0), null)
+  assert.equal(exports.decodeRateOf(null, 3000, 10), null)
+  assert.equal(exports.decodeRateOf(1000, undefined, 10), null)
+})
+
+test('a step boundary does not blank the reasoning and tool row', async () => {
+  const fetchStub = createStreamingFetchStub({
+    handlers: streamingHandlers({
+      snapshot: { ok: true, inheritedEventCount: 0, running: true, status: 'running', lastError: null, entries: [], live: null }
+    })
+  })
+  const { exports, runtime, scheduler } = createRuntimeWith(fetchStub)
+  runtime.open('main-1')
+  runtime.setVisible('main-1', true)
+  await runtime.send('main-1', 'go')
+  scheduler.runAll()
+  await flush()
+
+  const live = (attemptId, step, blocks) => sseFrame('live', {
+    live: { revision: step, activeAttempt: { attemptId, turn: 1, step, nextIndex: blocks.length, blocks } }
+  })
+
+  fetchStub.streams[0].queue.push(sseFrame('hello', {
+    ok: true, inheritedEventCount: 0, status: 'running', running: true, lastError: null, entries: [], truncated: false, live: null
+  }))
+  await flush()
+
+  // Step 1: reasoning and a tool call.
+  fetchStub.streams[0].queue.push(live('a1', 1, [{ kind: 'reasoning', text: 'look at the file' }, { kind: 'tool-call', callId: 'c1', name: 'bash', argsRaw: '{}' }]))
+  await flush()
+  assert.deepEqual(liveKinds(exports, runtime, 'main-1'), ['reasoning', 'tool-call'])
+
+  // The host drops its attempt at the step boundary.
+  fetchStub.streams[0].queue.push(sseFrame('live', { live: null }))
+  await flush()
+  assert.deepEqual(liveKinds(exports, runtime, 'main-1'), ['reasoning', 'tool-call'], 'the row survives the gap')
+
+  // Step 2 starts with the tool result: both steps stay visible.
+  fetchStub.streams[0].queue.push(live('a2', 2, [{ kind: 'text', text: 'Answer' }]))
+  await flush()
+  assert.deepEqual(liveKinds(exports, runtime, 'main-1'), ['reasoning', 'tool-call', 'text'], 'finished steps stay above the new one')
+
+  // The turn ends: the fold owns the blocks, so the carry must be gone.
+  fetchStub.streams[0].queue.push(sseFrame('event', {
+    entry: { seq: 1, type: 'turn/start', time: 1, data: { turn: 1 } }
+  }))
+  fetchStub.streams[0].queue.push(sseFrame('live', { live: null }))
+  await flush()
+  fetchStub.streams[0].queue.push(sseFrame('event', {
+    entry: { seq: 2, type: 'turn/end', time: 2, data: { turn: 1, reason: { kind: 'complete' } } }
+  }))
+  await flush()
+  assert.deepEqual(liveKinds(exports, runtime, 'main-1'), [], 'after the turn ends the live row is empty')
+})
+
+test('the runtime measures decode time from the first streamed frame to the settlement', async () => {
+  const fetchStub = createStreamingFetchStub({
+    handlers: streamingHandlers({
+      snapshot: { ok: true, inheritedEventCount: 0, running: false, status: 'idle', lastError: null, entries: [], live: null }
+    })
+  })
+  let clock = 1_000_000
+  const { runtime, scheduler } = createRuntimeWith(fetchStub, { config: { now: () => clock } })
+  runtime.open('main-1')
+  runtime.setVisible('main-1', true)
+  await runtime.send('main-1', 'go')
+  scheduler.runAll()
+  await flush()
+
+  fetchStub.streams[0].queue.push(sseFrame('hello', {
+    ok: true,
+    inheritedEventCount: 0,
+    status: 'running',
+    running: true,
+    lastError: null,
+    entries: [],
+    truncated: false,
+    live: {
+      revision: 1,
+      activeAttempt: { attemptId: 'a1', turn: 1, step: 1, nextIndex: 1, blocks: [{ kind: 'text', text: 'H' }] }
+    }
+  }))
+  await flush()
+  assert.equal(runtime.getState('main-1').decodeStartedAt, clock, 'the window opens at the first streamed frame')
+
+  clock += 2000
+  const settled = assistantEntry(2, [{ type: 'text', text: 'Hello' }])
+  settled.data.usage = { inputTokens: 10, outputTokens: 400 }
+  fetchStub.streams[0].queue.push(sseFrame('event', { entry: settled }))
+  await flush()
+  const state = runtime.getState('main-1')
+  assert.deepEqual(state.rate, { outputTokens: 400, seconds: 2, perSecond: 200, measured: true })
+  assert.equal(state.decodeStartedAt, null, 'the window closes at the settlement')
+
+  // The attempt and its message share one turn/step; a duplicate settlement must not
+  // widen the window and halve the figure.
+  clock += 2000
+  const duplicate = assistantEntry(3, [{ type: 'text', text: 'Hello' }])
+  duplicate.data.usage = { inputTokens: 10, outputTokens: 400 }
+  fetchStub.streams[0].queue.push(sseFrame('event', { entry: duplicate }))
+  await flush()
+  assert.equal(runtime.getState('main-1').rate.perSecond, 200)
+})
+
+test('rateOf reads the last settled turn, skipping inherited events and short turns', () => {
+  const { exports } = loadBundle()
+  const entries = [
+    { seq: 1, type: 'turn/start', time: 1000, data: { turn: 1 } },
+    { seq: 2, type: 'assistant/message', time: 1500, data: { turn: 1, usage: { inputTokens: 10, outputTokens: 300 } } },
+    { seq: 3, type: 'turn/end', time: 4000, data: { turn: 1 } }
+  ]
+  const rate = exports.rateOf(entries, 0)
+  assert.equal(rate.outputTokens, 300)
+  assert.equal(rate.seconds, 3)
+  assert.equal(rate.perSecond, 100)
+
+  assert.equal(exports.rateOf(entries, 4), null, 'inherited turns carry no rate for this card')
+  assert.equal(
+    exports.rateOf([
+      { seq: 1, type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { seq: 2, type: 'assistant/message', time: 1010, data: { turn: 1, usage: { outputTokens: 40 } } },
+      { seq: 3, type: 'turn/end', time: 1200, data: { turn: 1 } }
+    ], 0),
+    null,
+    'a sub-quarter-second turn is not a meaningful rate'
+  )
+  assert.equal(exports.rateOf([], 0), null)
+  assert.equal(exports.rateOf(undefined, 0), null)
+})
+
+test('detailsDockOf shows this card token count and its output rate', () => {
+  const { exports } = loadBundle()
+  const t = (key, params) => {
+    const copy = exports.EN_DICT[key] ?? key
+    if (params === undefined) return copy
+    return copy.replace(/\{(\w+)\}/g, (match, name) => (params[name] === undefined ? match : String(params[name])))
+  }
+  const metrics = {
+    uncachedInputTokens: 10,
+    outputTokens: 300,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 310
+  }
+  const dock = exports.detailsDockOf(t, metrics, { outputTokens: 300, seconds: 3, perSecond: 100 })
+  assert.equal(dock.props.className, 'sc-dock sc-float-dock')
+  const nodes = dock.children.flat(2)
+  const texts = nodes
+    .map((child) => (typeof child === 'string' ? child : child !== null && child !== undefined && Array.isArray(child.children) ? child.children[0] : undefined))
+    .filter((value) => typeof value === 'string')
+  assert.ok(texts.some((value) => value.includes('310')), String(texts))
+  assert.ok(texts.some((value) => value.includes('100 tok/s')), String(texts))
+
+  assert.equal(exports.detailsDockOf(t, null, null), null, 'nothing to show before the first settlement')
+})
+
+test('defaultFloatFrame parks a half-viewport card in the bottom-right corner', () => {
+  const { exports } = loadBundle()
+  const viewport = { width: 1400, height: 900 }
+  const frame = exports.defaultFloatFrame(viewport)
+  assert.equal(frame.width, Math.round(viewport.width * 0.46))
+  assert.equal(frame.height, Math.round(viewport.height * 0.5))
+  assert.equal(frame.left, viewport.width - frame.width - 8)
+  assert.equal(frame.top, viewport.height - frame.height - 8)
+
+  const big = exports.defaultFloatFrame({ width: 4000, height: 3000 })
+  assert.equal(big.width, 720, 'the width cap holds on a huge window')
+  assert.equal(big.height, 620)
+
+  const small = exports.defaultFloatFrame({ width: 600, height: 400 })
+  assert.ok(small.width >= 240 && small.height >= 160, 'floors keep it usable on a small window')
+  assert.ok(small.left >= 8 && small.top >= 8, 'it still starts inside the viewport')
+
+  const guessed = exports.defaultFloatFrame(undefined)
+  assert.ok(guessed.width > 0 && guessed.height > 0)
+})
+
+test('clampFloatFrame keeps the card inside the viewport while dragging and resizing', () => {
+  const { exports } = loadBundle()
+  const viewport = { width: 1200, height: 800 }
+  const dragged = exports.clampFloatFrame({ left: -400, top: -50, width: 360, height: 300 }, viewport)
+  assert.deepEqual([dragged.left, dragged.top], [8, 8])
+
+  const offRight = exports.clampFloatFrame({ left: 5000, top: 5000, width: 360, height: 300 }, viewport)
+  assert.equal(offRight.left, viewport.width - 360 - 8)
+  assert.equal(offRight.top, viewport.height - 300 - 8)
+
+  const tiny = exports.clampFloatFrame({ left: 100, top: 100, width: 10, height: 10 }, viewport)
+  assert.ok(tiny.width >= 240, tiny.width)
+  assert.ok(tiny.height >= 160, tiny.height)
+
+  const huge = exports.clampFloatFrame({ left: 100, top: 100, width: 5000, height: 5000 }, viewport)
+  assert.equal(huge.width, viewport.width - 16)
+  assert.equal(huge.height, viewport.height - 16)
+})
+
+test('More details opens one floating card, sends at once and continues it on the next press', async () => {
+  const fetchStub = createFetchStub({
+    create: { ok: true, sessionId: 'side-1', inheritedEventCount: 0 },
+    prompt: { ok: true },
+    snapshot: { ok: true, inheritedEventCount: 0, running: false, status: 'idle', lastError: null, entries: [] }
+  })
+  const { exports, runtime } = createRuntimeWith(fetchStub)
+  const details = exports.createDetailsController({ runtime })
+  const first = '> first pick\n\nTell me more about this.'
+  const opened = details.request({ parentId: 'session-1', text: first })
+  assert.deepEqual(opened, { reused: false, panelId: 'details-1' })
+  assert.deepEqual(details.getCurrent(), { panelId: 'details-1', parentId: 'session-1' })
+  await flush()
+  assert.deepEqual(fetchStub.calls.map((call) => call.url), [`${API_PREFIX}create`, `${API_PREFIX}prompt`])
+  assert.equal(fetchStub.calls[0].body.sourceId, 'session-1', 'the card forks from the main conversation, never from its own tab id')
+  assert.equal(fetchStub.calls[1].body.text, first)
+  assert.equal(runtime.getState('details-1').draft, '', 'the card has no draft: the prompt goes out on its own')
+
+  const second = '> second pick\n\nTell me more about this.'
+  const again = details.request({ parentId: 'session-1', text: second })
+  assert.deepEqual(again, { reused: true, panelId: 'details-1' })
+  await flush()
+  assert.equal(
+    fetchStub.calls.filter((call) => call.url === `${API_PREFIX}create`).length,
+    1,
+    'a repeated press continues the same side session instead of forking'
+  )
+  assert.equal(fetchStub.calls.at(-1).body.text, second)
+  assert.equal(fetchStub.calls.at(-1).body.sessionId, 'side-1')
+
+  const other = details.request({ parentId: 'session-2', text: second })
+  assert.equal(other.reused, false, 'another main conversation gets its own card')
+  assert.equal(other.panelId, 'details-2')
+})
+
+test('expanding the card hands its live side session to the next sidebar tab', async () => {
+  const fetchStub = createFetchStub({
+    create: { ok: true, sessionId: 'side-1', inheritedEventCount: 0 },
+    prompt: { ok: true },
+    close: { ok: true },
+    snapshot: { ok: true, inheritedEventCount: 0, running: false, status: 'idle', lastError: null, entries: [] }
+  })
+  const { exports, runtime } = createRuntimeWith(fetchStub)
+  const details = exports.createDetailsController({ runtime })
+  details.request({ parentId: 'session-1', text: '> pick\n\nTell me more about this.' })
+  await flush()
+  assert.equal(runtime.getState('details-1').sessionId, 'side-1')
+  assert.equal(runtime.takeAdopt(), null, 'nothing is queued before the expand')
+
+  assert.equal(details.expand(), 'side-1')
+  assert.equal(details.getCurrent(), null, 'the card is gone from the screen')
+  assert.equal(runtime.takeAdopt(), 'side-1', 'the tab that mounts next resumes this side session')
+  await flush()
+  assert.equal(
+    fetchStub.calls.some((call) => call.url === `${API_PREFIX}close`),
+    false,
+    'expanding must keep the session alive, unlike closing'
+  )
+  assert.equal(runtime.getState('details-1'), null, 'the card record is released')
+})
+
+test('closing the floating card disposes its side session and drops the anchor', async () => {
+  const fetchStub = createFetchStub({
+    create: { ok: true, sessionId: 'side-1', inheritedEventCount: 0 },
+    prompt: { ok: true },
+    close: { ok: true },
+    snapshot: { ok: true, inheritedEventCount: 0, running: false, status: 'idle', lastError: null, entries: [] }
+  })
+  const { exports, runtime } = createRuntimeWith(fetchStub)
+  const details = exports.createDetailsController({ runtime })
+  details.request({ parentId: 'session-1', text: '> pick\n\nTell me more about this.', anchor: null })
+  await flush()
+  details.close()
+  assert.equal(details.getCurrent(), null)
+  assert.equal(details.getState(), null)
+  await flush()
+  assert.equal(fetchStub.calls.at(-1).url, `${API_PREFIX}close`)
+  assert.equal(runtime.getState('details-1'), null, 'the panel record is gone with the card')
+  assert.equal(details.send('follow up'), false, 'a closed card cannot take a message')
+  assert.deepEqual(details.request({ parentId: 'session-1', text: '   ' }), { reused: false, panelId: null })
+})
+
+test('the floating card renders the answer rows with a follow-up composer', () => {
+  const { exports } = loadBundle()
+  const seen = []
+  const runtime = {
+    subscribe: () => () => {},
+    getVersion: () => 1,
+    getState: (panelId) => {
+      seen.push(panelId)
+      return {
+        mainId: panelId,
+        sessionId: 'side-1',
+        nodes: [{ kind: 'assistant', seq: 1, time: 1700000001000, blocks: [{ kind: 'text', text: 'the explanation' }] }],
+        pending: [{
+          id: 'p1',
+          text: `> src/client/index.ts\n\n${exports.EN_DICT['details.prompt']}`,
+          time: 1700000002000,
+          seen: new Set(),
+          images: []
+        }],
+        draft: '',
+        images: [],
+        running: false,
+        sending: false,
+        error: null,
+        pollError: null,
+        lastError: null,
+        live: null,
+        sequence: 0
+      }
+    },
+    send: () => {}
+  }
+  let current = { panelId: 'details-1', parentId: 'session-1' }
+  const controller = {
+    subscribe: () => () => {},
+    getVersion: () => 1,
+    getCurrent: () => current,
+    getState: () => runtime.getState('details-1'),
+    request: () => ({ reused: false, panelId: 'details-1' }),
+    send: () => true,
+    close: () => { current = null }
+  }
+  let expanded = 0
+  const card = exports.DetailsPopover({
+    controller,
+    runtime,
+    t: (key) => exports.EN_DICT[key],
+    locale: null,
+    onExpand: () => { expanded += 1 }
+  })
+  assert.equal(card.props.className, 'sc-float')
+  assert.equal(card.props.role, 'dialog')
+  assert.equal(card.props['aria-label'], 'More details')
+  assert.equal(card.props.style.width, '471px', 'a 1024-wide viewport gives the share-based width')
+  assert.equal(card.props.style.left, '545px', 'the card is parked bottom-right')
+  assert.equal(typeof card.props.style.height, 'string')
+  assert.ok(seen.includes('details-1'))
+  const [head, body, dock, composer, resize, resizeLeft] = card.children
+  assert.equal(head.props.className, 'sc-float-head')
+  assert.equal(typeof head.props.onPointerDown, 'function', 'the header drags the card')
+  assert.equal(resize.props.className, 'sc-float-resize')
+  assert.equal(typeof resize.props.onPointerDown, 'function', 'the bottom-right corner resizes the card')
+  assert.equal(resizeLeft.props.className, 'sc-float-resize sc-float-resize-left')
+  assert.equal(typeof resizeLeft.props.onPointerDown, 'function', 'the bottom-left corner resizes the card too')
+  assert.equal(body.props.className, 'sc-float-body')
+  const rows = body.children.flat(2).filter((child) => child !== null && child !== undefined)
+  assert.ok(rows.some((child) => child.type === exports.AssistantRow), 'the answer row renders inside the card')
+  const pendingRow = rows.find((child) => child.props !== undefined && child.props.pending !== undefined)
+  assert.ok(pendingRow !== undefined, 'the optimistic row renders while the turn runs')
+  assert.equal(
+    pendingRow.props.pending.text,
+    '> src/client/index.ts',
+    'the optimistic row must not paint the raw instructions before the echo replaces it'
+  )
+  assert.equal(composer.props.className, 'sc-float-composer')
+  assert.equal(dock, null, 'no usage line before the first settlement')
+  const [input, send] = composer.children
+  assert.equal(input.type, 'textarea')
+  assert.equal(input.props.placeholder, 'Ask a follow-up…')
+  assert.equal(typeof input.props.onKeyDown, 'function')
+  assert.equal(send.props.className, 'sc-send')
+  assert.equal(send.props['aria-label'], 'Send message')
+  const expand = head.children.find((child) => child !== null && child !== undefined && child.props !== undefined && child.props.className === 'sc-float-action')
+  assert.ok(expand !== undefined, 'the header offers the expand action')
+  assert.equal(expand.props['aria-label'], 'Open in side chat')
+  expand.props.onClick()
+  assert.equal(expanded, 1, 'the expand action reaches its handler')
 })
 
 test('requestDraft queues text for the next mounted side chat only', () => {
@@ -889,7 +1374,9 @@ test('apply injects the stylesheet with the dsh-side-chat marker and sc- classes
   assert.ok(style.textContent.includes('.sc-root'))
   assert.ok(style.textContent.includes('.sc-error-detail'))
   assert.equal(style.textContent.includes('.sc-panel'), false, 'the floating panel root must be gone')
-  assert.equal(style.textContent.includes('position: fixed'), false, 'nothing in the panel floats')
+  assert.equal(style.textContent.includes('min(460px'), false, 'no floating width in the tab body')
+  assert.ok(style.textContent.includes('.sc-float {'), 'the More details card owns its floating rule')
+  assert.ok(style.textContent.includes('.sc-float-body'), 'the card body styles its own scroll area')
   assert.ok(style.textContent.includes('[data-text-interaction-surface].sc-ask-surface'), 'the companion styles the shared selection pill')
   assert.ok(style.textContent.includes('.sc-ask-segment'), 'the companion contributes its segment rule')
   assert.equal(style.textContent.includes('min(460px'), false, 'no floating width in the tab body')

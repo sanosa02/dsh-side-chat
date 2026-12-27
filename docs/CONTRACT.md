@@ -228,6 +228,9 @@ and the tab strip's add control each open a fresh instance.
 | `ctx.uiConversation.interactions.register` | `{ id: pkg + '/selection', onInteraction }` | admit a main-conversation text selection and show its action surface |
 | `ctx.slots.register` | `{ name: 'conversation.chat.text-interaction', key: pkg + '/selection' }` | the **Ask in side chat** button rendered through that seat |
 
+- **Route.** `create` inherits the parent's logged request route (`provider`, `model`,
+  `reasoningEffort`, `maxTokens`) unchanged: a side chat is the same agent on the same route,
+  nothing about the model is re-decided for the card or the tab.
 - One side session per tab instance, not per parent session. The client derives an opaque
   per-tab identity `${sourceId}#${tabId}` from the parent session id and the tab instance
   id, keys its per-tab runtime record by that identity, and sends it as `instanceKey` on
@@ -260,19 +263,98 @@ and the tab strip's add control each open a fresh instance.
   consumer (registered earlier) owns a plain `selection`; this consumer therefore also
   admits `contextmenu` on the same selection and suppresses the native menu while it opens.
   On a build without such an earlier consumer, plain selection reaches this consumer too.
-  A **companion segment** joins that surface so both actions read as one pill: the client
-  registers a `shell.overlay` entry that appends its segment inside the chat's own
+  Two **companion segments** join that surface so all three actions read as one pill: the
+  client registers a `shell.overlay` entry that appends its segments inside the chat's own
   `[data-text-interaction-surface]` element and adds `sc-ask-surface` to it, which restyles
-  the pair as one floating pill (shared background, radius, shadow and a divider). It
-  removes both when the surface closes, the selection empties, or the visible surface is
-  this plugin's fallback consumer (which already carries its own button). The press turns
-  the selection into a Markdown quote (`> …`) ending in one newline, queues it in the client
-  runtime, asks the composer to focus at the draft caret, and calls
-  `ctx.sidebarRight.openTab('side-chat')`, which mints a fresh tab; the next tab body that
-  mounts consumes the queued text as its composer draft. No host route and no session is
-  created by selecting or by the press — the draft session still starts at send. The
-  selection travels as text only; the plugin reads no DOM offsets and no session log. The
-  client half therefore declares `uiConversation` in its `inject` list alongside
+  them as one floating pill (shared background, radius, shadow and dividers). It removes all
+  of them when the surface closes, the selection empties, or the visible surface is this
+  plugin's fallback consumer (which already carries its own buttons).
+- **Ask in side chat.** The press turns the selection into a Markdown quote (`> …`) ending in
+  one newline, queues it in the client runtime, asks the composer to focus at the draft
+  caret, and calls `ctx.sidebarRight.openTab('side-chat')`, which mints a fresh tab; the next
+  tab body that mounts consumes the queued text as its composer draft.
+- **More details.** The second gesture (`details.*` copy) never opens a sidebar tab: it opens
+  or continues one **floating card**. `openDetails(text, sessionId)` builds the wire body with
+  `detailsDraftText` — the Markdown quote plus the localized `details.prompt` instruction —
+  and calls
+  `createDetailsController({ runtime }).request({ parentId, text, anchor })`.
+- **The floating card.** One card at a time, owned by `createDetailsController`. `request`
+  reuses the open card when its `parentId` equals the new one and the panel is not sending
+  (it re-anchors to the newest selection and sends the new prompt into the same side
+  conversation), otherwise it closes the old card, allocates a panel id (`details-N`) and
+  calls `runtime.open(panelId, parentId)` + `runtime.setVisible(panelId, true)` +
+  `runtime.send(panelId, text)`. The panel record is the ordinary runtime record — creation,
+  streaming, `send`, errors and disposal are the existing code, so the card costs no new
+  host route and no new session mechanism. `parentId` never comes from a guess: the
+  seat's own `inject`, else the last session any session-scoped seat rendered for (the tab
+  body also caches its parent), else the DOM the shell rendered around the selection —
+  `sessionIdFromElement` resolves `[data-conversation-session]`, which is exactly how the
+  shell itself resolves a gesture's session (`target.closest('[data-conversation-session]')`),
+  with older attribute spellings tolerated and an ancestor walk as the fallback. The press
+  therefore works from the companion segment too, which never sees the seat's `inject`. It
+  **never opens the sidebar**: if no parent can be resolved the card still opens and the
+  host's `unknown-source` surfaces as the card's error strip.
+  `close()` sets visibility false, disposes through the runtime and drops the record; a
+  closed card cannot be reopened and the next press allocates a new panel id.
+- **Card rendering.** `DetailsPopover` subscribes to the controller and the runtime and renders
+  the same rows as the sidebar panel — `transcriptRowsOf(state, { t, userText })`, so reasoning
+  folds and tool calls are visible in the card — with `userText` running `detailsDisplayText`,
+  which hides the seeded `details.prompt` instruction so the card shows the quote only — and the
+  same transform runs on the optimistic `pending` row, which otherwise carries the raw wire text
+  and would flash the whole instruction for one frame before the echo replaces it. That
+  instruction is the whole brief, not a request for "more": verdict first, plain words with
+  the precise term parenthesised, short paragraphs, repository claims verified and cited as
+  `path:line` (or marked unverified in the answer language), ambiguity named, read-only unless
+  a follow-up asks otherwise, and the answer in the conversation's language. The last two are
+  tail rules on purpose — a terse language-neutral prompt lets a bilingual model drift to its
+  default language, and the plugin's injected developer section would otherwise license real
+  edits during what is meant to be an explanation. It also
+  renders pending rows, the error strip and a one-line
+  follow-up composer (Enter sends, Shift+Enter is a newline, a composing Enter is ignored).
+  `defaultFloatFrame(viewport)` is the birth frame: 46 % of the viewport width and 50 % of
+  its height (floors 240×160, caps 720×620), parked in the bottom-right corner with an 8 px
+  gap. The card is **not** anchored to the selection any more: it appears at that frame every
+  time and keeps the frame the user gave it for as long as that card lives. The card paints with the shell's own floating-surface
+  tokens: the surface is a `color-mix` of the conversation's own `--dsw-alias-bg-layer-1`
+  with a slice of `--dsw-alias-label-primary`, so the card lifts off the transcript while
+  staying inside the active palette; the header and composer use a slightly stronger mix and
+  the input field a weaker one, so the three bands stay distinguishable in either theme.
+- **Window behaviour.** The card is a window, not a tooltip: pressing elsewhere in the
+  transcript does **not** close it (only Esc, the close button, or expanding does). The header
+  is the drag handle (`pointerdown` on the header starts a window-level `pointermove` /
+  `pointerup` pair; the card takes its start rect from `getBoundingClientRect`), and the
+  bottom corners resize it — `.sc-float-resize` (south-east) and `.sc-float-resize-left`
+  (south-west, which moves the left edge and keeps the right one put) both feed
+  `resizeFloatFrame(origin, corner, dx, dy)`. Every gesture writes the same local frame state
+  through `clampFloatFrame(frame, viewport)`, which enforces the 240×160 minimum, caps the
+  size at the viewport minus two gaps, and keeps the whole card inside the viewport. A frame
+  the user set wins over the anchor; a new card starts from its anchor again. Geometry is
+  presentation only — nothing about the card's position is persisted or sent anywhere.
+- **Expand into a sidebar tab.** The header's expand action hands the live side session over:
+  `controller.expand()` reads the panel's `sessionId`, releases the local panel record
+  (`runtime.release`, which stops timers and drops the record **without** the host
+  `close` call), queues the id through `runtime.requestAdopt`, and clears the card; the
+  caller then calls `ctx.sidebarRight.openTab('side-chat')`. The tab body consumes
+  `runtime.takeAdopt()` on mount and calls `runtime.resume(panelId, adopted)` instead of its
+  own restore path, so the conversation continues in the sidebar with the same side session
+  and no new fork. When the card never created a session (an empty press), nothing is queued
+  and the tab opens blank. Expanding is therefore the only path that keeps a card's session
+  alive; closing still disposes it.
+- **Card usage line.** Between the transcript and the composer sits `detailsDockOf(t, metrics,
+  rate)`: this card's own token total (from `metricsOf`, which excludes inherited events) and
+  a rate. The preferred one is measured: the runtime stamps `decodeStartedAt` on the first
+  streamed frame of an attempt (the `hello` or `live` frame, whichever arrives first) and
+  closes the window at the settling event, so `decodeRateOf` is output tokens over pure
+  generation time — no prefill, no time-to-first-token, no tool gaps — which is what a
+  transcript's tok/s is normally read as. One turn/step is measured once (`rateKey`), so the
+  attempt and its message cannot widen the window and halve the figure. When no stream is
+  available (poll fallback) the card falls back to `rateOf(entries, inheritedEventCount)`, the
+  last settled turn's output tokens over its `turn/start`→`turn/end` span, which does include
+  tool time — the two are told apart by their tooltip copy. Windows under 250 ms and inherited
+  turns produce no rate; with no settled usage yet the line is absent rather than zero. Default card size is 420 px wide, at most 520 px
+  tall, otherwise the viewport cap from `clampFloatFrame`.
+  The card declares `pointer-events: auto` because `shell.overlay` may not. The client half
+  therefore declares `uiConversation` in its `inject` list alongside
   `sidebarRight`/`sidebarRightTabs`/`slots`/`locale`.
 
 ## Rendering contract (client)
@@ -281,6 +363,12 @@ and the tab strip's add control each open a fresh instance.
   it is available, else `/side-chat/api/snapshot` polling (`running` → ~400 ms, idle →
   ~1500 ms). Both are stopped while the panel is closed or the page is hidden. `fromSeq`
   starts at the fork floor (`inheritedEventCount`) and advances to `max(seen seq) + 1`.
+- **Live row continuity.** The host drops its live attempt at every step boundary (`start` of the
+  next step replaces it, `end` clears it), so the client keeps the finished steps of the turn in
+  flight as `liveCarry` and renders them above the streaming step (`liveBlocksOf`). A step
+  boundary therefore never blanks the reasoning/tool row, and the carry is dropped when the
+  turn ends (the fold owns the blocks then), when a new prompt goes out, or when a different
+  turn starts. A carried attempt id cannot be painted twice if the same attempt reappears.
 - Tab chip title and new side chat: the title slot renders the plain localized title for the
   first side chat of a parent session and the indexed key `tab.titleIndexed`
   (`Side chat {index}` / `侧边会话 {index}`) for later ones, numbered per parent session.
@@ -528,6 +616,12 @@ Performance & usage detailed/compact preference.
 
 ## Boundary prompt (host, exact first line)
 
-The injected user message must start with `Side conversation boundary.`; the panel also
+The injected user message must start with `Side conversation boundary.`. Its recent-activity
+block is built with `{ activeTurn: inheritedEventCount > 0 }`: when the fork floor sits inside
+the parent's running turn, the parent's committed assistant steps there are a *partial answer*
+the user is already reading, so they are excluded — only its user messages and tool events
+remain as reference. The message then closes with one fixed line naming the following message
+as the only request, so a question quoted in the reference block cannot be answered instead.
+The panel also
 accepts the `plugin: side-chat` source as the hiding marker. Unlike Codex `/side` and
 `dsh-side-session`, the prompt **allows real mutations** in the same workspace.

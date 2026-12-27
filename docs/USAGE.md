@@ -17,7 +17,7 @@ English | [中文](../README.zh.md)
 | UI surface | Web GUI only (`dsh.client.platform: web`), as a native tab in the right Sidebar; includes the Desktop app window |
 | Node.js | `>= 22` for the repository and its tests; the plugin has no runtime dependencies |
 | profile | a normal DSH profile such as `desktop` or `web` |
-| services | `webServer`, `agents`, `timer` are required; `sessionPersistence`, `attachments`, `fileReferences`, `sessionReferenceResolver` are used when present |
+| services | `webServer`, `agents`, `std:timer` are required (DSH 0.4 moved the timer key from `timer`); `sessionPersistence`, `attachments`, `fileReferences`, `sessionReferenceResolver` are used when present |
 | UI language | follows the DSH language setting: `zh` and `en` are built in; other languages fall back to English |
 
 The plugin imports nothing from `@deepseek-ai/*`, so there is no build step and no version
@@ -169,6 +169,63 @@ text: the side
 chat does not receive DOM positions, surrounding turns, or a hidden snapshot — the normal
 create-on-first-send rules still apply. If several tabs are mounting at the same moment
 (for example a restored layout), the queued selection goes to the first one that mounts.
+
+## More details in a floating card
+
+The same pill carries a **More details** segment, the one-gesture version of the flow above:
+the selection is quoted, an implicit instruction ("Tell me more about this.", localized) is
+appended and **sent at once** in a small floating card next to the text — the right sidebar
+is not opened, no tab is created, and the main conversation keeps its own draft and scroll
+position. Use it to understand one paragraph of a long answer without interrupting the task.
+
+- While it answers, the reasoning and tool calls of the turn stay visible: finished steps of the
+  turn remain above the one still streaming instead of blinking in and out at each step.
+- The card opens in the **bottom-right corner** at roughly half the window (46 % wide, 50 %
+  tall), and shows the same transcript the sidebar tab would: your quoted
+  selection (the implicit instruction is hidden there from the first frame — it was sent, it is
+  just noise on screen), the reasoning and tool folds, the reply, and a one-line **follow-up** box. Above
+  the composer a slim line reports this card's token total and the last generation's
+  **tok/s**, measured over the streaming window (first frame → settlement), so it is
+  comparable with the performance figures elsewhere in the app rather than diluted by the
+  inherited prefill and tool time. When the live stream is unavailable the line falls back to
+  a whole-turn average, and its tooltip says so. The implicit
+  What the card asks for is fixed and short: the verdict first, then plain-language reasoning,
+  every repository claim checked and cited (`path:line`) or explicitly marked unverified,
+  ambiguous readings named, no edits or commands unless you ask in a follow-up, and the answer
+  in the conversation's own language. Enter sends, Shift+Enter starts a new line, an IME composition
+  Enter is ignored. Reasoning folds, tool output, the usage dock and the image rail stay out
+  of the card — they belong to the sidebar tab.
+- It behaves like a window, not a tooltip: **clicking elsewhere in the transcript does not
+  close it**, so you can read the main conversation, copy something, and come back. Drag it
+  by its header, resize it from either bottom corner (it never leaves the viewport, never
+  gets smaller than 240×160), or close it with Esc or the **×** button. Its surface uses the
+  shell's floating-card colours and shadow, so it stands out from the transcript in both the
+  light and the dark theme.
+- A second press from the same main conversation sends into **that same** card, so the
+  explanation and your follow-ups form one continuous side conversation; the card re-anchors
+  to the newest selection only if you have not moved it. Pressing from another main
+  conversation, or while the card is streaming, opens a new card (a streaming card cannot
+  take a second prompt).
+- The **⤢** action in the header expands the card into a normal side-chat tab in the right
+  sidebar and **keeps the conversation**: the tab resumes the same side session instead of
+  forking a new one. That is the way to keep a discussion you want to continue with the full
+  panel (process folds, usage dock, `@` references, images). Closing the card without
+  expanding still destroys its side session; expanding is the only move that preserves it.
+- The card is an ordinary side chat underneath: it inherits the parent's history on its first
+  send, keeps the same agent, tools and workspace access, and lives in isolation from the
+  main transcript. "More details" therefore saves the typing, not the fork.
+- Opening the card while the main conversation is still answering is safe: the turn in
+  flight is not injected as history (only its question is, as reference), and the side agent is
+  told which message is the actual request — so it answers your passage, not the parent's
+  question.
+- The card inherits the parent conversation's route as-is (model, reasoning effort, tool
+  set): it is the same agent, not a special cheap mode. Expanding the card into a sidebar tab
+  resumes that same side session, so nothing about it is re-decided.
+- The gesture never opens the sidebar, from either entry point: the seated action knows its
+  conversation directly, and the pill segment resolves it from the conversation the selection
+  sits in (the same `data-conversation-session` lookup the shell uses for its own gestures).
+- If the shell renders no selection surface for another consumer, right-clicking inside the
+  highlighted text offers **More details** as a fallback.
 
 ## Return a reply to the main chat
 
